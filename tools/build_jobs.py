@@ -25,6 +25,9 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import places   # 11/29: a map point for each job + the phone's town lists (tools/places.py, GeoNames CC BY 4.0)
+
 # ----------------------------------------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------------------------------------
@@ -40,7 +43,7 @@ MAX_AGE_DAYS = 60            # keep jobs posted or updated in the last 60 days
 SHARDS = 64                  # detail_00 .. detail_63
 KW_MAX = 25                  # keywords per job
 MAX_JOBS = 25000             # hard cap on rows in jobs.json
-MAX_BYTES = 3_000_000        # jobs.json size budget (uncompressed); lowest-priority rows are dropped to fit
+MAX_BYTES = 3_250_000        # jobs.json size budget (uncompressed); lowest-priority rows are dropped to fit (+250 KB 11/29 for "geo")
 MAX_PER_COMPANY = 200        # one huge board (e.g. 2,000+ openings) never crowds out everyone else
 SUM_CHARS = 500              # detail summary length
 REQ_MAX = 8                  # requirement lines per job
@@ -50,7 +53,9 @@ USAJOBS_MAX_PAGES = 10       # pages of 500
 
 CREDIT = ("Jobs from companies' own job boards (Greenhouse, Lever, Ashby), Jobicy (remote) and USAJOBS (federal).")
 FIELDS = ["id", "title", "company", "loc", "state", "remote", "min", "max", "period", "posted", "url", "src",
-          "kw", "shard", "ind", "type"]   # "type" added 11/17 (Job type filter, Scott's Welcome look); "" when the board doesn't say
+          "kw", "shard", "ind", "type", "geo"]   # "type" added 11/17 (Job type filter, Scott's Welcome look); "" when the board doesn't say
+# "geo" added 11/29 (Scott: "sort according to closest geography to where client choose and go further out from that"): up to 6
+# [lat, lon] points, one per US place the job lists (tools/places.py), or 0 when none could be placed (a state alone, "US", remote).
 
 NOW = datetime.now(timezone.utc)
 CUTOFF = NOW - timedelta(days=MAX_AGE_DAYS)
@@ -1140,7 +1145,7 @@ def job_type_from(raw, title=""):
 
 def make_job(**kw):
     base = dict(id="", title="", company="", loc="", state="", remote=0, min=0, max=0, period="", posted="",
-                url="", src="", lines=[], dept="", type="", ind="", tier=1, fresh=None)
+                url="", src="", lines=[], dept="", type="", ind="", tier=1, fresh=None, places=[], pts=[])
     base.update(kw)
     return base
 
@@ -1174,7 +1179,7 @@ def fetch_greenhouse(emp):
         dept = ((j.get("departments") or [{}])[0] or {}).get("name", "") if j.get("departments") else ""
         out.append(make_job(
             id=f"gh:{tok}:{j.get('id')}", title=clean_title(j.get("title")), company=emp["name"],
-            loc=short_loc(parts) or loc_name[:40], state=state, remote=remote,
+            loc=short_loc(parts) or loc_name[:40], state=state, remote=remote, places=parts or [loc_name],
             min=sal[0] if sal else 0, max=sal[1] if sal else 0, period=sal[2] if sal else "",
             posted=(first or upd).strftime("%Y-%m-%d"), url=j.get("absolute_url") or "", src="Greenhouse",
             lines=lines, dept=re.sub(r"^\d+\s+", "", dept)[:60], type=job_type_from(meta_type, j.get("title")),
@@ -1216,7 +1221,7 @@ def fetch_lever(emp):
             sal = salary_from_text((j.get("additionalPlain") or "") + "\n" + "\n".join(t for _, t in lines))
         out.append(make_job(
             id=f"lv:{tok}:{j.get('id')}", title=clean_title(j.get("text")), company=emp["name"],
-            loc=short_loc(locs), state=state, remote=remote,
+            loc=short_loc(locs), state=state, remote=remote, places=locs,
             min=sal[0] if sal else 0, max=sal[1] if sal else 0, period=sal[2] if sal else "",
             posted=(created or upd).strftime("%Y-%m-%d"), url=j.get("hostedUrl") or "", src="Lever",
             lines=lines, dept=(cat.get("department") or cat.get("team") or "")[:60],
@@ -1268,7 +1273,7 @@ def fetch_ashby(emp):
             sal = salary_from_text("\n".join(t for _, t in lines))
         out.append(make_job(
             id=f"as:{tok}:{j.get('id')}", title=clean_title(j.get("title")), company=emp["name"],
-            loc=short_loc(locs), state=state, remote=remote,
+            loc=short_loc(locs), state=state, remote=remote, places=locs,
             min=sal[0] if sal else 0, max=sal[1] if sal else 0, period=sal[2] if sal else "",
             posted=(pub or upd).strftime("%Y-%m-%d"), url=j.get("jobUrl") or "", src="Ashby",
             lines=lines, dept=(j.get("department") or j.get("team") or "")[:60],
@@ -1390,7 +1395,8 @@ def fetch_usajobs():
             job = make_job(
                 id=f"us:{jid}", title=clean_title(m.get("PositionTitle")),
                 company=(m.get("OrganizationName") or m.get("DepartmentName") or "US Government")[:60],
-                loc=short_loc(names), state=state, remote=remote,
+                loc=short_loc(names), state=state, remote=remote, places=names,
+                pts=[(p.get("Latitude"), p.get("Longitude")) for p in plocs],
                 min=sal[0] if sal else 0, max=sal[1] if sal else 0, period=sal[2] if sal else "",
                 posted=pub.strftime("%Y-%m-%d"), url=m.get("PositionURI") or "", src="USAJOBS", lines=lines,
                 dept=(m.get("DepartmentName") or cat)[:60], type=job_type_from(sched, m.get("PositionTitle")),
@@ -1429,7 +1435,7 @@ def shard_of(job_id):
 
 def row_of(j):
     return [j["id"], j["title"], j["company"], j["loc"], j["state"], j["remote"], j["min"], j["max"], j["period"],
-            j["posted"], j["url"], j["src"], j["kw"], j["shard"], j["ind"], j.get("type") or ""]
+            j["posted"], j["url"], j["src"], j["kw"], j["shard"], j["ind"], j.get("type") or "", j.get("geo") or 0]
 
 
 def dumps(obj):
@@ -1530,6 +1536,7 @@ def main():
             continue
         j["kw"] = keywords(j["title"], j["lines"])
         j["shard"] = shard_of(j["id"])
+        j["geo"] = places.geo_points(j.get("places"), j.get("pts")) if j["tier"] != 2 else []
         n = len(dumps(row_of(j)).encode("utf-8")) + 2
         if size + n > budget:
             break
@@ -1589,6 +1596,11 @@ def main():
     if missing:
         log(f"WARNING: {len(missing)} keywords used in jobs.json are not in vocab.json: {missing[:10]}")
     write_atomic(DETAIL_DIR / "vocab.json", dumps({"made": made, "words": words, "map": amap}) + "\n")
+
+    # The phone's town + ZIP lists, one small file per state (only the state the person types is downloaded).
+    n_pl, pl_bytes = places.write_phone_files(DETAIL_DIR / "places", made)
+    n_geo = sum(1 for j in kept if j.get("geo"))
+    log(f"Places: {n_geo} of {len(kept)} jobs have a map point; {n_pl} town files ({pl_bytes / 1e6:.1f} MB) in jobs/places/")
 
     # Main file: one row per line (smaller git diffs).
     head = {"made": made, "credit": CREDIT, "counts": counts, "fields": FIELDS}
