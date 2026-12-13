@@ -1,0 +1,71 @@
+# alert.yml
+# Save to: C:\MarvelApps\jobhub\.github\workflows\alert.yml
+# JOB HUB - THE MORNING ALERT (12/13). At each of these hours it sends an EMPTY message to the phones whose morning it is (7 AM on the
+# person's own clock); the phone does the matching by itself. See tools/send_alert.py. One clock line per hour, so the script knows
+# which hour it is even when GitHub starts it late. 11-18 UTC = 7 AM from New York (summer) to Hawaii.
+# Until the two secrets are there (docs/hub_improvement/jobmatch/MORNING_ALERT.md) every run says "not set up" and stops.
+
+name: Job Hub morning alert
+
+on:
+  schedule:
+    - cron: "7 11 * * *"
+    - cron: "7 12 * * *"
+    - cron: "7 13 * * *"
+    - cron: "7 14 * * *"
+    - cron: "7 15 * * *"
+    - cron: "7 16 * * *"
+    - cron: "7 17 * * *"
+    - cron: "7 18 * * *"
+  workflow_dispatch:
+    inputs:
+      dry:
+        description: "Count only, send nothing (1 = yes)"
+        default: "1"
+      hour:
+        description: "Which hour's phones, UTC, 11 to 18 (empty = the hour now). Each phone in it gets a message"
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jobhub-alert-${{ github.event.schedule || 'by-hand' }}
+  cancel-in-progress: false
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Is it set up?
+        id: ready
+        env:
+          KEY: ${{ secrets.ALERT_KEY_PRIVATE }}
+          LIST: ${{ secrets.FIREBASE_SA }}
+        run: |
+          if [ -n "$KEY" ] && [ -n "$LIST" ]; then echo "yes=1" >> "$GITHUB_OUTPUT"; else echo "The morning alert isn't set up yet. Nothing to do."; fi
+
+      - uses: actions/checkout@v4
+        if: steps.ready.outputs.yes == '1'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        if: steps.ready.outputs.yes == '1'
+        with:
+          python-version: "3.12"
+
+      - name: The signing tool (no secrets in this step)
+        if: steps.ready.outputs.yes == '1'
+        run: python -m pip install --quiet "cryptography>=43,<51"
+
+      - name: Tell the phones today's list is ready
+        if: steps.ready.outputs.yes == '1'
+        env:
+          ALERT_KEY_PRIVATE: ${{ secrets.ALERT_KEY_PRIVATE }}
+          FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+          ALERT_SCHEDULE: ${{ github.event.schedule }}
+          ALERT_DRY: ${{ github.event.inputs.dry }}
+          ALERT_HOUR: ${{ github.event.inputs.hour }}
+        run: python tools/send_alert.py

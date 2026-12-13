@@ -6,7 +6,8 @@ hub to list of aps", 11/15 his 6-screen board, 11/17 "Job Hub"). Board + plan: C
 
 This repo is Job Hub's OWN shell plus its daily job feed: index.html, manifest.json, icons, sw.js, privacy.html, jobs.json +
 jobs/ (built by tools/build_jobs.py) and the GitHub robot that rebuilds them. The app itself is the shared Hub engine in the Day Hub
-repo, run with window.DH_MODE = "job" plus job.js and jobtiles.css (Job Hub's look, loaded only here).
+repo, run with window.DH_MODE = "job" plus job.js, jobmatch.js (the matching rules, also
+read by sw.js), jobkit.js (share in, usual answers, PDFs), jobalert.js, jobtiles.css and jobmatch.css (loaded only here).
 
 - Screens (the board): Career Command Center (Home), Job Radar, Is This Job Right for Me?, Resume Studio, Your Opportunity Pipeline,
   Smart Alerts. Plus What I'm Looking For (the weights), Check a Job I Found (paste any job from any site), More.
@@ -23,10 +24,14 @@ repo, run with window.DH_MODE = "job" plus job.js and jobtiles.css (Job Hub's lo
 - jobs/new.json (12/12): jobs first seen in the last two days, for the morning alert. jobs/gone.json: jobs that left the list in the
   last 8 days, so a source that was down for a day doesn't come back as "new". jobs/files.json: every feed file, for the fallback
   (tools/live_feed.py) when a build fails; if one of them won't come, nothing is published and the site that is up stays.
-- Robot checks, no network: python tests/test_feed.py
+- The morning alert (12/13, NOT switched on): an EMPTY message at 7 AM on the person's clock; the phone does the matching by itself
+  (sw.js push -> dayhub/jobmatch.js). tools/send_alert.py + .github/workflows/alert.yml; tools/make_alert_key.py makes the key pair.
+  How it works and the set-up: C:/MarvelApps/docs/hub_improvement/jobmatch/MORNING_ALERT.md.
+- Share a job in (12/13): manifest.json share_target -> sw.js answers from the phone -> "Check a Job I Found" filled in (jobkit.js).
+- Robot checks, no network: python tests/test_feed.py and python tests/test_alert.py
 - Rules kept from the plan: never invent experience; the match score shows its evidence (the job's words on the resume, and the ones
   missing); unknown stays unknown; Apply always opens the employer's own posting; resume tips are plain rules, no AI.
-- Matching runs on the phone. Weights start at Scott's: pay 30, qualifications 25, remote 20, stability 15, growth 10.
+- Matching runs on the phone. Weights start at Scott's: pay 30, qualifications 25, remote 20, experience 15, industry 10.
 - Own data on the phone (jobhub.v1, S.jh), in the normal backup. Current pay is never sent to Ask.
 - Reminders: an interview the evening before (6 PM) and 2 hours before; a follow-up date at 10 AM.
 - Icons: gold briefcase over the sunset city, drawn in code - docs/jobhub_design_2026-11-15/make_jobhub_icons.py.
@@ -36,5 +41,5 @@ repo, run with window.DH_MODE = "job" plus job.js and jobtiles.css (Job Hub's lo
 - Publishing: .github/workflows/jobs.yml builds the feed and publishes the WHOLE site to Pages from the run (daily, on every push to
   main, and by hand). The feed is never committed (.gitignore) - it changes about 13 MB a day. A failed build still publishes, with
   yesterday's live feed, and the run shows as failed. Needs Settings -> Pages -> Source = "GitHub Actions".
-- Release order: create the repo, set Pages Source to GitHub Actions, push THIS repo first (wait for the run), then the Day Hub repo.
+- Release order: the Day Hub repo first (the app's code), then this one: sw.js keeps the engine files for offline use, so they must be live already.
 - Tests: the Day Hub repo (python tests/test_job.py; plus tests/run_tests.py for the whole engine).
