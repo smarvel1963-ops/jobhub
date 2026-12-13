@@ -60,7 +60,7 @@ def can_stand_in(folder, now):
         made = made if made.tzinfo else made.replace(tzinfo=timezone.utc)
     except Exception:
         return False
-    need = [f"{st}.json" for st in ix["st"]] + (["US.json"] if ix.get("us") else [])
+    need = [f"{st}.json" for st in ix["st"]] + (["US.json"] if ix.get("us") else []) + [f"detail_{i:02d}.json" for i in range(64)]
     return (now - made).days < KEEP_DAYS and all((Path(folder) / n).exists() for n in need)
 
 

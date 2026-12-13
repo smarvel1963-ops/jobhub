@@ -15,12 +15,14 @@ repo, run with window.DH_MODE = "job" plus job.js and jobtiles.css (Job Hub's lo
   USAJOBS and says so). No LinkedIn / Indeed bots. Remotive and The Muse were checked and left out (terms / blocked).
 - Benefits (12/12): the robot reads what each posting itself says - vacation (days, unlimited, or only mentioned), health, 401(k),
   parental leave - before the benefits lines are dropped for the skill words (tools/benefits.py). Last column "ben" in jobs.json
-  ("v15hk"; "" = not said) + the posting's own words in the detail file. First real run: 528 of 8,139 jobs give a number of vacation
-  days, 388 say unlimited, 3,714 mention time off, 2,616 say nothing about any of the four.
+  ("v15hk"; "" = not said) + the posting's own words in the detail file. More than one number = the lowest
+  counts; "interns are not eligible" = nothing for an intern's job. Real run 12/13: 493 of 8,139 jobs give a number of vacation days,
+  310 say unlimited, 3,814 mention time off, 2,662 say nothing about any of the four.
 - Federal jobs (12/12): in jobs/gov/, one file per state + US.json (remote) + their own detail files (tools/gov_jobs.py). Never in
   jobs.json, which is full (MAX_BYTES). No key = jobs/gov/index.json says 0. USAJOBS down = yesterday's files stay, up to a week.
-- jobs/new.json (12/12): jobs first seen in the last two days, for the morning alert. jobs/files.json: every feed file, for the
-  fallback (tools/live_feed.py) when a build fails.
+- jobs/new.json (12/12): jobs first seen in the last two days, for the morning alert. jobs/gone.json: jobs that left the list in the
+  last 8 days, so a source that was down for a day doesn't come back as "new". jobs/files.json: every feed file, for the fallback
+  (tools/live_feed.py) when a build fails; if one of them won't come, nothing is published and the site that is up stays.
 - Robot checks, no network: python tests/test_feed.py
 - Rules kept from the plan: never invent experience; the match score shows its evidence (the job's words on the resume, and the ones
   missing); unknown stays unknown; Apply always opens the employer's own posting; resume tips are plain rules, no AI.

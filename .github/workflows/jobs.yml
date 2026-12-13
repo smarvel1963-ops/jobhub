@@ -51,6 +51,7 @@ jobs:
         env:
           USAJOBS_KEY: ${{ secrets.USAJOBS_KEY }}
           USAJOBS_EMAIL: ${{ secrets.USAJOBS_EMAIL }}
+          ALERT_KEY_PUBLIC: ${{ secrets.ALERT_KEY_PUBLIC }}
         run: python tools/build_jobs.py
 
       - name: Build failed - keep yesterday's live feed

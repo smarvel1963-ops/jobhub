@@ -6,11 +6,14 @@
 # 12/12/2026 (Job Hub matching plan): what each posting says about benefits (tools/benefits.py: last column "ben" + the posting's own
 # words in the detail file), federal jobs in jobs/gov/ by state (tools/gov_jobs.py), jobs/new.json (jobs first seen in the last two
 # days, for the morning alert) and jobs/files.json (the list of every feed file, for the fallback in tools/live_feed.py).
+# 12/13: jobs/alert.json, the public half of the morning alert's key. No key = the app shows no Morning Alert switch.
+#        jobs/gone.json, jobs that left the list in the last 8 days: when a source is down for a day, its jobs aren't "new" the next day.
 #
 # Run:   python tools/build_jobs.py                 (normal daily build)
 #        python tools/build_jobs.py --force         (skip the "new total under half of last time" guard)
 #        python tools/build_jobs.py --check-employers   (only re-check every board in employers.json; writes nothing)
 # Env:   USAJOBS_KEY + USAJOBS_EMAIL (optional; without both, USAJOBS is skipped). Keys are never printed or stored.
+#        ALERT_KEY_PUBLIC (optional: the half of the alert's key phones are meant to see; tools/make_alert_key.py)
 # Python 3.12+, standard library only.
 
 import html
@@ -55,8 +58,10 @@ REQ_MAX = 8                  # requirement lines per job
 REQ_CHARS = 160              # max length of one requirement line
 JOBICY_MAX_PAGES = 15        # cursor pages of 100 (the Jobicy feed only holds the last 7 days)
 USAJOBS_MAX_PAGES = 20       # pages of 500 = 10,000 rows, the most USAJOBS gives for one search
+USAJOBS_MAX_SECONDS = 900    # a crawling USAJOBS never uses up the robot's hour: yesterday's federal jobs stay
 NEW_DAYS = 2                 # jobs/new.json: jobs first seen today or yesterday ...
 NEW_POSTED_DAYS = 7          # ... and posted in the last week (an old job that comes back into the list is not "new")
+GONE_DAYS = 8                # jobs/gone.json: how long a job that left the list is remembered (longer than NEW_POSTED_DAYS)
 
 CREDIT = "Jobs from companies' own job boards (Greenhouse, Lever, Ashby) and Jobicy (remote)."
 CREDIT_GOV = "Jobs from companies' own job boards (Greenhouse, Lever, Ashby), Jobicy (remote) and USAJOBS (federal)."
@@ -1363,9 +1368,10 @@ def usajobs_job(item):
     disp = m.get("PositionLocationDisplay") or ""
     gov_places, countries = [], set()
     for p in plocs:
-        sub = (p.get("CountrySubDivisionCode") or "").strip()
-        st = STATE_CODES.get(sub.lower(), sub.upper() if sub.upper() in VALID_CODES else "") or detect_state(p.get("LocationName") or "")
-        countries.add(p.get("CountryCode") or "")
+        sub, country = (p.get("CountrySubDivisionCode") or "").strip(), (p.get("CountryCode") or "").strip()
+        home = country in ("", "United States", "US", "USA")                    # "Tbilisi, Georgia" is not in the state of Georgia
+        st = (STATE_CODES.get(sub.lower(), sub.upper() if sub.upper() in VALID_CODES else "") or detect_state(p.get("LocationName") or "")) if home else ""
+        countries.add(country)
         gov_places.append((p.get("LocationName") or disp, st, p.get("Latitude"), p.get("Longitude")))
     countries.discard("")
     if not gov_places and detect_state(disp):
@@ -1376,6 +1382,8 @@ def usajobs_job(item):
     names = [g[0] for g in gov_places] or [disp]
     states = {g[1] for g in gov_places}
     remote = 1 if (det.get("RemoteIndicator") in (True, "True", "true") or re.search(r"remote|anywhere", disp, re.I)) else 0
+    if not gov_places and not remote and re.search(r"guam|puerto rico|virgin islands|samoa|mariana", disp + " " + " ".join(str(p.get("LocationName")) for p in plocs), re.I):
+        return None                                                             # the app's places are the 50 states and DC: it would read as "anywhere"
     sal = None
     for r in m.get("PositionRemuneration") or []:
         unit = rate.get((r.get("RateIntervalCode") or r.get("Description") or "").upper().strip())
@@ -1421,15 +1429,19 @@ def fetch_usajobs():
         log("USAJOBS: no key yet - skipped")
         return [], "skipped (no key)"
     headers = {"Host": "data.usajobs.gov", "User-Agent": email, "Authorization-Key": key}
-    out, seen, page, pages = [], set(), 1, 1
+    out, seen, page, pages, t0 = [], set(), 1, 1, time.time()
     while page <= min(pages, USAJOBS_MAX_PAGES):
         st, d = get_json("https://data.usajobs.gov/api/search?ResultsPerPage=500&WhoMayApply=public&Fields=Full"
                          f"&SortField=opendate&SortDirection=Desc&Page={page}", headers=headers, timeout=120)
         if st != 200 or not isinstance(d, dict):
             if page == 1:
                 return None, f"HTTP {st}"
+            if gov_jobs.can_stand_in(DETAIL_DIR / "gov", NOW):
+                return None, f"page {page} of {pages}: HTTP {st}"               # yesterday's whole list is better than part of today's
             log(f"USAJOBS: page {page} of {pages} failed (HTTP {st}) - going on with {len(out)} jobs")
             break
+        if time.time() - t0 > USAJOBS_MAX_SECONDS:
+            return None, f"too slow ({page} of {pages} pages)"
         sr = d.get("SearchResult") or {}
         try:
             pages = int((sr.get("UserArea") or {}).get("NumberOfPages") or 1)
@@ -1490,7 +1502,7 @@ def gov_row(j):
 
 def read_benefits(j):
     lines = j.get("ben_lines") or j["lines"]
-    j["ben"], j["ben_words"] = benefits.read(lines, heading_flags(lines))
+    j["ben"], j["ben_words"] = benefits.read(lines, heading_flags(lines), j["title"])
 
 
 def detail_of(j):
@@ -1529,13 +1541,14 @@ def write_details(folder, jobs, made):
     return total, changed
 
 
-def first_seen(j, prev_ids, prev_days, today):
-    """The day this robot first saw a job, or "" when that was more than NEW_DAYS ago (or can't be told)."""
+def first_seen(j, prev_ids, prev_days, today, gone=()):
+    """The day this robot first saw a job, or "" when that was more than NEW_DAYS ago (or can't be told).
+    gone = jobs that were in the list some day this past week and then weren't: back again is not new."""
     oldest = (today - timedelta(days=NEW_DAYS - 1)).isoformat()
     day = prev_days.get(j["id"])
     if day is not None:
         return day if day >= oldest else ""
-    if j["id"] in prev_ids:
+    if j["id"] in prev_ids or j["id"] in gone:
         return ""
     if prev_ids:
         return today.isoformat() if j["posted"] >= (today - timedelta(days=NEW_POSTED_DAYS)).isoformat() else ""
@@ -1552,7 +1565,17 @@ def old_new_days():
         return {}
 
 
-def build_gov(jobs, state, made, force):
+def old_gone(today):
+    """{id: the last day it was in the list} for the jobs that left it in the last GONE_DAYS days (jobs/gone.json, from the live site)."""
+    try:
+        d = json.loads((DETAIL_DIR / "gone.json").read_text(encoding="utf-8"))["d"]
+        first = (today - timedelta(days=GONE_DAYS)).isoformat()
+        return {str(k): str(v) for k, v in d.items() if str(v) >= first}
+    except Exception:
+        return {}
+
+
+def build_gov(jobs, state, made, force, gone=()):
     """Writes jobs/gov/. state: "ok" | "no key" | "failed". -> how many federal jobs the site carries."""
     folder = DETAIL_DIR / "gov"
     old = gov_jobs.old_index(folder)
@@ -1569,13 +1592,14 @@ def build_gov(jobs, state, made, force):
         if state == "failed":
             jobs = []
     old_days, today = gov_jobs.old_days(folder), NOW.date()
+    old_ids, flagged = set(old_days), {k: v for k, v in old_days.items() if v}
     jobs.sort(key=lambda j: (j["posted"], j["id"]), reverse=True)
     for j in jobs:
         j["kw"] = keywords(j["title"], j["lines"])
         j["shard"] = shard_of(j["id"])
         j["geo"] = []
         read_benefits(j)
-        j["day"] = first_seen(j, set(old_days), {k: v for k, v in old_days.items() if v}, today)
+        j["day"] = first_seen(j, old_ids, flagged, today, gone)
     gov_jobs.clear(folder)
     used = gov_jobs.write(folder, jobs, made, GOV_FIELDS, gov_row, short_loc, places.geo_points, write_atomic, log)
     if used:
@@ -1716,12 +1740,22 @@ def main():
     for j in kept:
         counts[j["src"]] += 1
 
-    prev_days, today = old_new_days(), NOW.date()
+    prev_days, today, gone = old_new_days(), NOW.date(), old_gone(NOW.date())
+    old_gov = set(gov_jobs.old_days(DETAIL_DIR / "gov"))
     for j in kept:
         read_benefits(j)
-        j["day"] = first_seen(j, prev_ids, prev_days, today)
+        j["day"] = first_seen(j, prev_ids, prev_days, today, gone)
     shard_bytes, changed = write_details(DETAIL_DIR, kept, made)
-    n_gov = build_gov(gov, gov_state, made, force)
+    try:
+        n_gov = build_gov(gov, gov_state, made, force, gone)
+    except Exception as e:                        # a surprise in the federal jobs never costs the day's company jobs
+        log(f"Government jobs: FAILED - {type(e).__name__}: {str(e)[:120]}")
+        n_gov = build_gov([], "no key", made, force)
+
+    # Jobs that left the list today, or in the last days (a source that was down comes back: its jobs aren't new again).
+    now_ids = {j["id"] for j in kept} | set(gov_jobs.old_days(DETAIL_DIR / "gov"))
+    gone = {k: v for k, v in gone.items() if k not in now_ids} | {k: today.isoformat() for k in (prev_ids | old_gov) - now_ids}
+    write_atomic(DETAIL_DIR / "gone.json", dumps({"made": made, "d": gone}) + "\n")
 
     # Skill word list for the phone (finds skill words in a pasted job or resume). Written every run.
     freq = {}
@@ -1751,6 +1785,10 @@ def main():
     new_rows = [[j["id"], j["title"], j["company"], j["loc"], j["state"], j["remote"], j["min"], j["max"], j["period"], j["posted"],
                  j["kw"], j["ind"], j.get("type") or "", j.get("geo") or 0, j["ben"], j["day"]] for j in fresh]
     write_atomic(DETAIL_DIR / "new.json", dumps({"made": made, "fields": NEW_FIELDS})[:-1] + ',"m":[\n' + ",\n".join(map(dumps, new_rows)) + "\n]}\n")
+
+    # The morning alert's public key: a phone needs it to turn the alert on (dayhub/jobalert.js). "" = not set up.
+    key = os.environ.get("ALERT_KEY_PUBLIC", "").strip()
+    write_atomic(DETAIL_DIR / "alert.json", dumps({"key": key if re.fullmatch(r"[A-Za-z0-9_-]{87}", key) else ""}) + "\n")
 
     # The list of every feed file: what the fallback copies when a build fails (tools/live_feed.py).
     names = ["jobs.json"] + sorted("jobs/" + p.relative_to(DETAIL_DIR).as_posix() for p in DETAIL_DIR.rglob("*.json") if p.name != "files.json")
