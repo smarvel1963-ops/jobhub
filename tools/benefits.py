@@ -93,7 +93,10 @@ _BW = (r"(?<!relocation )(?<!visa )(?<!immigration )(?<!sponsorship )(?:\bbenefi
 _DENY = re.compile(r"(?:\bnot\b(?! only| just| limited| to mention)|\bcannot\b|n['’]t\b|\bnever\b)[^.;]{0,25}\b(?:eligible|entitled|qualify|offer(?:ed)?|receive|provided?)\b[^.;]{0,60}?" + _BW +
                    r"|" + _BW + r"[^.;]{0,30}(?:\bineligible\b|\bnot (?:eligible|included|offered|provided|available)\b)"
                    r"|\b(?:position|role|job|internship|contract) (?:does|will) not include\b[^.;]{0,40}?" + _BW +
-                   r"|\bineligible for\b[^.;]{0,40}?" + _BW + r"|\bno (?:company |employee )?benefits\b|\bwithout benefits\b|\bnon[- ]?benefits?(?:ed)?[- ](?:eligible|position|role)", re.I)
+                   r"|\bineligible for\b[^.;]{0,40}?" + _BW + r"|\bno (?:company |employee )?benefits\b|\bwithout benefits\b|\bnon[- ]?benefits?(?:ed)?[- ](?:eligible|position|role)"
+                   r"|\b(?:no|without)\s+(?:any\s+)?(?:paid\s+)?(?:pto|time off|vacations?|(?:health|medical|dental)\s+(?:insurance|coverage|plan)|40[13]\s?\(?\s?[kb]\)?|retirement plan)"      # "no PTO, no 401k"
+                   r"(?![\s-]*(?:limits?|caps?|track\w*|accru\w*|blackout\w*|minimum|maximum|polic\w*|premiums?|costs?|deductibles?|wait\w*|vesting|required|days?\s+(?:limit|cap)))"
+                   r"|(?:\bpto\b|paid time off|\bvacation|\b(?:health|medical) insurance\b|\b40[13]\s?\(?k\)?)\s*:\s*(?:none|no|n/a)\s*(?:[,.;)]|$)", re.I)
 # ... but "this pay range does not include bonus, equity and benefits" and "no visa sponsorship benefits" are not about the benefits.
 _NO_DENY = re.compile(r"\bsponsorship\b|\bvisas?\b|\brelocation\b|\b(?:range|salary|salaries|rate|ote)\b[^.;]{0,80}\bnot include", re.I)
 _GROUPS = {"intern": r"\bintern(?:s|ships?)?\b|\bco-?ops?\b", "temp": r"\btemp(?:orary|s)?\b|\bseasonal\b|\bfixed[- ]term\b", "contract": r"\bcontract(?:ors?|s)?\b|\bfreelanc\w+\b|\b1099\b",
