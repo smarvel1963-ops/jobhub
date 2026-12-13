@@ -13,6 +13,15 @@ repo, run with window.DH_MODE = "job" plus job.js and jobtiles.css (Job Hub's lo
 - The jobs: free, legal sources only - companies' own job boards (Greenhouse, Lever, Ashby), Jobicy remote jobs (credited, links go
   to Jobicy) and USAJOBS federal jobs (needs a free key: GitHub secrets USAJOBS_KEY + USAJOBS_EMAIL; without them the robot skips
   USAJOBS and says so). No LinkedIn / Indeed bots. Remotive and The Muse were checked and left out (terms / blocked).
+- Benefits (12/12): the robot reads what each posting itself says - vacation (days, unlimited, or only mentioned), health, 401(k),
+  parental leave - before the benefits lines are dropped for the skill words (tools/benefits.py). Last column "ben" in jobs.json
+  ("v15hk"; "" = not said) + the posting's own words in the detail file. First real run: 528 of 8,139 jobs give a number of vacation
+  days, 388 say unlimited, 3,714 mention time off, 2,616 say nothing about any of the four.
+- Federal jobs (12/12): in jobs/gov/, one file per state + US.json (remote) + their own detail files (tools/gov_jobs.py). Never in
+  jobs.json, which is full (MAX_BYTES). No key = jobs/gov/index.json says 0. USAJOBS down = yesterday's files stay, up to a week.
+- jobs/new.json (12/12): jobs first seen in the last two days, for the morning alert. jobs/files.json: every feed file, for the
+  fallback (tools/live_feed.py) when a build fails.
+- Robot checks, no network: python tests/test_feed.py
 - Rules kept from the plan: never invent experience; the match score shows its evidence (the job's words on the resume, and the ones
   missing); unknown stays unknown; Apply always opens the employer's own posting; resume tips are plain rules, no AI.
 - Matching runs on the phone. Weights start at Scott's: pay 30, qualifications 25, remote 20, stability 15, growth 10.

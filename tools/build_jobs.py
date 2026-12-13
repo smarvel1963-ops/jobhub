@@ -3,6 +3,9 @@
 # Builds the daily Job Hub feed: pulls company job boards (Greenhouse, Lever, Ashby), Jobicy remote jobs and
 # USAJOBS federal jobs, then writes jobs.json (small list for phones) + jobs/detail_00..63.json (job details)
 # + jobs/vocab.json (skill words the phone uses to read a pasted job or a resume).
+# 12/12/2026 (Job Hub matching plan): what each posting says about benefits (tools/benefits.py: last column "ben" + the posting's own
+# words in the detail file), federal jobs in jobs/gov/ by state (tools/gov_jobs.py), jobs/new.json (jobs first seen in the last two
+# days, for the morning alert) and jobs/files.json (the list of every feed file, for the fallback in tools/live_feed.py).
 #
 # Run:   python tools/build_jobs.py                 (normal daily build)
 #        python tools/build_jobs.py --force         (skip the "new total under half of last time" guard)
@@ -26,6 +29,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import benefits   # 12/12: vacation days, health, 401(k), parental leave - only what the posting says
+import gov_jobs   # 12/12: federal jobs, one file per state
 import places   # 11/29: a map point for each job + the phone's town lists (tools/places.py, GeoNames CC BY 4.0)
 
 # ----------------------------------------------------------------------------------------------------------
@@ -49,13 +54,20 @@ SUM_CHARS = 500              # detail summary length
 REQ_MAX = 8                  # requirement lines per job
 REQ_CHARS = 160              # max length of one requirement line
 JOBICY_MAX_PAGES = 15        # cursor pages of 100 (the Jobicy feed only holds the last 7 days)
-USAJOBS_MAX_PAGES = 10       # pages of 500
+USAJOBS_MAX_PAGES = 20       # pages of 500 = 10,000 rows, the most USAJOBS gives for one search
+NEW_DAYS = 2                 # jobs/new.json: jobs first seen today or yesterday ...
+NEW_POSTED_DAYS = 7          # ... and posted in the last week (an old job that comes back into the list is not "new")
 
-CREDIT = ("Jobs from companies' own job boards (Greenhouse, Lever, Ashby), Jobicy (remote) and USAJOBS (federal).")
+CREDIT = "Jobs from companies' own job boards (Greenhouse, Lever, Ashby) and Jobicy (remote)."
+CREDIT_GOV = "Jobs from companies' own job boards (Greenhouse, Lever, Ashby), Jobicy (remote) and USAJOBS (federal)."
 FIELDS = ["id", "title", "company", "loc", "state", "remote", "min", "max", "period", "posted", "url", "src",
-          "kw", "shard", "ind", "type", "geo"]   # "type" added 11/17 (Job type filter, Scott's Welcome look); "" when the board doesn't say
+          "kw", "shard", "ind", "type", "geo", "ben"]   # "type" added 11/17 (Job type filter, Scott's Welcome look); "" when the board doesn't say
 # "geo" added 11/29 (Scott: "sort according to closest geography to where client choose and go further out from that"): up to 6
 # [lat, lon] points, one per US place the job lists (tools/places.py), or 0 when none could be placed (a state alone, "US", remote).
+# "ben" added 12/12: the posting's benefits in short ("v15hk", tools/benefits.py); "" = the posting doesn't say. It is NOT counted in
+# MAX_BYTES, so it never pushes a job out. The phone maps columns by name: an app from before a column just doesn't read it.
+GOV_FIELDS = FIELDS + ["close", "day"]   # federal files: the closing date, and the day this robot first saw the job ("" = over 2 days ago)
+NEW_FIELDS = ["id", "title", "company", "loc", "state", "remote", "min", "max", "period", "posted", "kw", "ind", "type", "geo", "ben", "day"]
 
 NOW = datetime.now(timezone.utc)
 CUTOFF = NOW - timedelta(days=MAX_AGE_DAYS)
@@ -95,7 +107,7 @@ def board_get_json(url):
     return cached_get_json(url, DEV_CACHE) if DEV_CACHE else get_json(url)
 
 
-def get_json(url, headers=None, tries=3):
+def get_json(url, headers=None, tries=3, timeout=TIMEOUT):
     """GET a URL and parse JSON. Returns (status, data). Retries 429 / 5xx / network errors with a backoff."""
     h = {"User-Agent": UA, "Accept": "application/json"}
     if headers:
@@ -104,7 +116,7 @@ def get_json(url, headers=None, tries=3):
     for attempt in range(tries):
         try:
             req = urllib.request.Request(url, headers=h)
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.status, json.loads(r.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as e:
             last = e.code
@@ -1333,22 +1345,90 @@ def fetch_jobicy():
     return out, None
 
 
+def _texts(v):
+    """A USAJOBS text field comes as one string or as a list of strings (the docs show one, the feed sends the other)."""
+    return [x for x in (v if isinstance(v, list) else [v]) if isinstance(x, str) and x.strip()]
+
+
+def usajobs_job(item):
+    """One SearchResultItem -> a job, or None when it is closed or too old."""
+    rate = {"PA": "year", "PER YEAR": "year", "PH": "hour", "PER HOUR": "hour", "PM": "month", "PER MONTH": "month",
+            "PW": "week", "PER WEEK": "week", "BW": "biweek", "PER TWO WEEKS": "biweek", "PD": "day", "PER DAY": "day"}
+    m = item.get("MatchedObjectDescriptor") or {}
+    pub, close = parse_dt(m.get("PublicationStartDate")), parse_dt(m.get("ApplicationCloseDate"))
+    if not pub or (close.date() < NOW.date() if close else pub < CUTOFF):      # still taking applications = kept, however old the posting
+        return None
+    det = ((m.get("UserArea") or {}).get("Details") or {})
+    plocs = [p for p in m.get("PositionLocation") or [] if isinstance(p, dict)]
+    disp = m.get("PositionLocationDisplay") or ""
+    gov_places, countries = [], set()
+    for p in plocs:
+        sub = (p.get("CountrySubDivisionCode") or "").strip()
+        st = STATE_CODES.get(sub.lower(), sub.upper() if sub.upper() in VALID_CODES else "") or detect_state(p.get("LocationName") or "")
+        countries.add(p.get("CountryCode") or "")
+        gov_places.append((p.get("LocationName") or disp, st, p.get("Latitude"), p.get("Longitude")))
+    countries.discard("")
+    if not gov_places and detect_state(disp):
+        gov_places = [(disp, detect_state(disp), None, None)]
+    if countries and not countries & {"United States", "US", "USA"} and not any(g[1] for g in gov_places):
+        return None                                                             # only outside the US: the app lists US jobs
+    gov_places = [g for g in gov_places if g[1]]
+    names = [g[0] for g in gov_places] or [disp]
+    states = {g[1] for g in gov_places}
+    remote = 1 if (det.get("RemoteIndicator") in (True, "True", "true") or re.search(r"remote|anywhere", disp, re.I)) else 0
+    sal = None
+    for r in m.get("PositionRemuneration") or []:
+        unit = rate.get((r.get("RateIntervalCode") or r.get("Description") or "").upper().strip())
+        try:
+            lo, hi = float(r.get("MinimumRange") or 0), float(r.get("MaximumRange") or 0)
+        except (TypeError, ValueError):
+            continue
+        if unit and lo > 0:
+            sal = annualize(lo, hi or lo, unit)
+            if sal:
+                break
+    lines = plain_lines("\n".join(_texts(det.get("JobSummary")) + _texts(m.get("QualificationSummary")) +
+                                  ["• " + x for x in _texts(det.get("MajorDuties"))]))
+    lines = [(b, _TAG.sub(" ", html.unescape(t)).strip()) for b, t in lines]
+    sched = (m.get("PositionSchedule") or [{}])[0].get("Name", "") if m.get("PositionSchedule") else ""
+    cat = (m.get("JobCategory") or [{}])[0].get("Name", "") if m.get("JobCategory") else ""
+    url = m.get("PositionURI") or ""
+    if not re.match(r"https://(?:www\.)?usajobs\.gov(?::443)?/", url):
+        return None                                                             # always the official announcement, never another link
+    burl = str(det.get("BenefitsUrl") or "").strip()
+    job = make_job(
+        id=f"us:{item.get('MatchedObjectId') or m.get('PositionID')}", title=clean_title(m.get("PositionTitle")),
+        company=(m.get("OrganizationName") or m.get("DepartmentName") or "US Government")[:60],
+        loc=short_loc(names), state=next(iter(states)) if len(states) == 1 else "", remote=remote, places=names,
+        pts=[(g[2], g[3]) for g in gov_places],
+        min=sal[0] if sal else 0, max=sal[1] if sal else 0, period=sal[2] if sal else "",
+        posted=pub.strftime("%Y-%m-%d"), url=url.replace(":443/", "/"), src="USAJOBS", lines=lines,
+        dept=(m.get("DepartmentName") or cat)[:60], type=job_type_from(sched, m.get("PositionTitle")),
+        ind="Government", tier=0, fresh=pub)
+    job["req_override"] = [_clip(x) for x in _texts(det.get("KeyRequirements"))][:REQ_MAX]
+    job["gov_places"] = gov_places
+    job["close"] = close.strftime("%Y-%m-%d") if close else ""
+    job["ben_lines"] = [(False, "Benefits:")] + plain_lines("\n".join(_texts(det.get("Benefits")))) + [(False, "The job:")] + lines
+    job["burl"] = burl[:300] if re.match(r"https://[a-z0-9.-]+\.gov(?:/|$)", burl, re.I) else ""
+    return job
+
+
 def fetch_usajobs():
+    """-> (jobs, None) | (None, why it failed) | ([], "skipped (no key)"). The key is only ever put in the request's header."""
     key = os.environ.get("USAJOBS_KEY", "").strip()
     email = os.environ.get("USAJOBS_EMAIL", "").strip()
     if not key or not email:
         log("USAJOBS: no key yet - skipped")
         return [], "skipped (no key)"
     headers = {"Host": "data.usajobs.gov", "User-Agent": email, "Authorization-Key": key}
-    out, page, pages = [], 1, 1
-    rate = {"PA": "year", "PER YEAR": "year", "PH": "hour", "PER HOUR": "hour", "PM": "month", "PER MONTH": "month",
-            "PW": "week", "PER WEEK": "week", "BW": "biweek", "PER TWO WEEKS": "biweek", "PD": "day", "PER DAY": "day"}
+    out, seen, page, pages = [], set(), 1, 1
     while page <= min(pages, USAJOBS_MAX_PAGES):
-        st, d = get_json(f"https://data.usajobs.gov/api/search?ResultsPerPage=500&Page={page}&WhoMayApply=public",
-                         headers=headers)
+        st, d = get_json("https://data.usajobs.gov/api/search?ResultsPerPage=500&WhoMayApply=public&Fields=Full"
+                         f"&SortField=opendate&SortDirection=Desc&Page={page}", headers=headers, timeout=120)
         if st != 200 or not isinstance(d, dict):
             if page == 1:
                 return None, f"HTTP {st}"
+            log(f"USAJOBS: page {page} of {pages} failed (HTTP {st}) - going on with {len(out)} jobs")
             break
         sr = d.get("SearchResult") or {}
         try:
@@ -1356,53 +1436,14 @@ def fetch_usajobs():
         except (TypeError, ValueError):
             pages = 1
         for item in sr.get("SearchResultItems") or []:
-            m = item.get("MatchedObjectDescriptor") or {}
-            pub = parse_dt(m.get("PublicationStartDate"))
-            if not pub or pub < CUTOFF:
+            try:
+                job = usajobs_job(item)
+            except Exception as e:                                              # one odd announcement never stops the rest
+                log(f"USAJOBS: one announcement skipped ({type(e).__name__})")
                 continue
-            det = ((m.get("UserArea") or {}).get("Details") or {})
-            plocs = m.get("PositionLocation") or []
-            disp = m.get("PositionLocationDisplay") or ""
-            names = [p.get("LocationName", "") for p in plocs if p.get("LocationName")] or [disp]
-            state = ""
-            if len(plocs) == 1:
-                sub = (plocs[0].get("CountrySubDivisionCode") or "").strip()
-                state = STATE_CODES.get(sub.lower(), sub.upper() if sub.upper() in VALID_CODES else "")
-            if not state and len(plocs) <= 1:
-                state = detect_state(disp)
-            remote = 1 if (det.get("RemoteIndicator") is True or re.search(r"remote|anywhere", disp, re.I)) else 0
-            countries = {p.get("CountryCode") for p in plocs if p.get("CountryCode")}
-            tier = 0 if (not countries or countries & {"United States", "US", "USA"}) else 2
-            sal = None
-            for r in m.get("PositionRemuneration") or []:
-                code = (r.get("RateIntervalCode") or r.get("Description") or "").upper().strip()
-                unit = rate.get(code)
-                try:
-                    lo, hi = float(r.get("MinimumRange") or 0), float(r.get("MaximumRange") or 0)
-                except (TypeError, ValueError):
-                    continue
-                if unit and lo > 0:
-                    sal = annualize(lo, hi or lo, unit)
-                    if sal:
-                        break
-            text = "\n".join([det.get("JobSummary") or "", m.get("QualificationSummary") or "",
-                              "\n".join("• " + x for x in (det.get("MajorDuties") or []) if isinstance(x, str))])
-            lines = plain_lines(text)
-            reqs = [_clip(x) for x in (det.get("KeyRequirements") or []) if isinstance(x, str) and x.strip()]
-            sched = (m.get("PositionSchedule") or [{}])[0].get("Name", "") if m.get("PositionSchedule") else ""
-            cat = (m.get("JobCategory") or [{}])[0].get("Name", "") if m.get("JobCategory") else ""
-            jid = item.get("MatchedObjectId") or m.get("PositionID")
-            job = make_job(
-                id=f"us:{jid}", title=clean_title(m.get("PositionTitle")),
-                company=(m.get("OrganizationName") or m.get("DepartmentName") or "US Government")[:60],
-                loc=short_loc(names), state=state, remote=remote, places=names,
-                pts=[(p.get("Latitude"), p.get("Longitude")) for p in plocs],
-                min=sal[0] if sal else 0, max=sal[1] if sal else 0, period=sal[2] if sal else "",
-                posted=pub.strftime("%Y-%m-%d"), url=m.get("PositionURI") or "", src="USAJOBS", lines=lines,
-                dept=(m.get("DepartmentName") or cat)[:60], type=job_type_from(sched, m.get("PositionTitle")),
-                ind="Government", tier=tier, fresh=pub)
-            job["req_override"] = reqs
-            out.append(job)
+            if job and job["title"] and job["id"] not in seen:
+                seen.add(job["id"])
+                out.append(job)
         page += 1
         time.sleep(1)
     return out, None
@@ -1433,9 +1474,113 @@ def shard_of(job_id):
     return zlib.crc32(job_id.encode("utf-8")) % SHARDS
 
 
-def row_of(j):
+def base_row(j):
+    """The row's columns up to "geo": what MAX_BYTES counts."""
     return [j["id"], j["title"], j["company"], j["loc"], j["state"], j["remote"], j["min"], j["max"], j["period"],
             j["posted"], j["url"], j["src"], j["kw"], j["shard"], j["ind"], j.get("type") or "", j.get("geo") or 0]
+
+
+def row_of(j):
+    return base_row(j) + [j.get("ben") or ""]
+
+
+def gov_row(j):
+    return row_of(j) + [j.get("close") or "", j.get("day") or ""]
+
+
+def read_benefits(j):
+    lines = j.get("ben_lines") or j["lines"]
+    j["ben"], j["ben_words"] = benefits.read(lines, heading_flags(lines))
+
+
+def detail_of(j):
+    """A job's entry in its detail file."""
+    reqs = j.get("req_override") or requirements(j["lines"])
+    # Summary skips the "about the company" / benefits / EEO blocks when the posting marks them with headings.
+    body = kw_lines(j["lines"])
+    body = body if sum(len(t) for _, t in body) >= 150 else j["lines"]
+    d = {"sum": summary(body), "req": reqs, "dept": j["dept"], "type": j["type"]}
+    if j.get("ben_words"):
+        d["ben"] = j["ben_words"]                 # the posting's own sentences about benefits
+    if j.get("burl"):
+        d["burl"] = j["burl"]                     # federal: the benefits page the announcement links
+    return d
+
+
+def write_details(folder, jobs, made):
+    """detail_00..63.json, only rewritten when their content changed. -> (bytes in all, files rewritten)"""
+    shards = [dict() for _ in range(SHARDS)]
+    for j in jobs:
+        shards[j["shard"]][j["id"]] = detail_of(j)
+    total, changed = 0, 0
+    for i, d in enumerate(shards):
+        path = folder / f"detail_{i:02d}.json"
+        body = dumps(d)
+        old_body = None
+        if path.exists():
+            try:
+                old_body = dumps(json.loads(path.read_text(encoding="utf-8")).get("d"))
+            except Exception:
+                old_body = None
+        if old_body != body:
+            write_atomic(path, '{"made":"' + made + '","d":' + body + "}\n")
+            changed += 1
+        total += path.stat().st_size
+    return total, changed
+
+
+def first_seen(j, prev_ids, prev_days, today):
+    """The day this robot first saw a job, or "" when that was more than NEW_DAYS ago (or can't be told)."""
+    oldest = (today - timedelta(days=NEW_DAYS - 1)).isoformat()
+    day = prev_days.get(j["id"])
+    if day is not None:
+        return day if day >= oldest else ""
+    if j["id"] in prev_ids:
+        return ""
+    if prev_ids:
+        return today.isoformat() if j["posted"] >= (today - timedelta(days=NEW_POSTED_DAYS)).isoformat() else ""
+    return today.isoformat() if j["posted"] >= oldest else ""      # the very first feed: only what was just posted
+
+
+def old_new_days():
+    """{id: day} from the new.json now on disk (the live one, downloaded before the build)."""
+    try:
+        d = json.loads((DETAIL_DIR / "new.json").read_text(encoding="utf-8"))
+        i, k = d["fields"].index("id"), d["fields"].index("day")
+        return {r[i]: str(r[k]) for r in d["m"]}
+    except Exception:
+        return {}
+
+
+def build_gov(jobs, state, made, force):
+    """Writes jobs/gov/. state: "ok" | "no key" | "failed". -> how many federal jobs the site carries."""
+    folder = DETAIL_DIR / "gov"
+    old = gov_jobs.old_index(folder)
+    if state == "no key":
+        gov_jobs.clear(folder)
+        gov_jobs.write(folder, [], made, GOV_FIELDS, gov_row, short_loc, places.geo_points, write_atomic, lambda *_: None)
+        return 0
+    few = bool(old and len(jobs) < old["n"] / 2 and not force)
+    if state == "failed" or few:
+        if gov_jobs.can_stand_in(folder, NOW):
+            log(f"Government jobs: {'USAJOBS is down' if state == 'failed' else 'only ' + str(len(jobs)) + ' came'} - "
+                f"keeping the {old['n']} from {old['made'][:10]}")
+            return old["n"]
+        if state == "failed":
+            jobs = []
+    old_days, today = gov_jobs.old_days(folder), NOW.date()
+    jobs.sort(key=lambda j: (j["posted"], j["id"]), reverse=True)
+    for j in jobs:
+        j["kw"] = keywords(j["title"], j["lines"])
+        j["shard"] = shard_of(j["id"])
+        j["geo"] = []
+        read_benefits(j)
+        j["day"] = first_seen(j, set(old_days), {k: v for k, v in old_days.items() if v}, today)
+    gov_jobs.clear(folder)
+    used = gov_jobs.write(folder, jobs, made, GOV_FIELDS, gov_row, short_loc, places.geo_points, write_atomic, log)
+    if used:
+        write_details(folder, used, made)
+    return len(used)
 
 
 def dumps(obj):
@@ -1449,11 +1594,14 @@ def write_atomic(path, text):
     os.replace(tmp, path)
 
 
-def previous_total():
+def previous_ids():
+    """The ids in the jobs.json now on disk (the live one, downloaded before the build)."""
     try:
-        return len(json.loads(MAIN_FILE.read_text(encoding="utf-8")).get("m") or [])
+        d = json.loads(MAIN_FILE.read_text(encoding="utf-8"))
+        i = (d.get("fields") or FIELDS).index("id")
+        return {r[i] for r in d.get("m") or []}
     except Exception:
-        return 0
+        return set()
 
 
 def check_employers():
@@ -1481,6 +1629,7 @@ def main():
     raw = {"Greenhouse": 0, "Lever": 0, "Ashby": 0, "Jobicy": 0, "USAJOBS": 0}
     failed = []
     all_jobs = []
+    gov, gov_state = [], "ok"
 
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         futs = [ex.submit(run_employer, e) for e in emps]
@@ -1501,8 +1650,13 @@ def main():
             if jobs is None:
                 failed.append(f"{name} ({err})")
                 log(f"{name}: FAILED - {err}")
+                if name == "USAJOBS":
+                    gov_state = "failed"
                 continue
             raw[name] += len(jobs)
+            if name == "USAJOBS":                 # federal jobs go in their own files, never in jobs.json
+                gov, gov_state = jobs, ("no key" if err else "ok")
+                continue
             all_jobs.extend(jobs)
     log(f"Fetched in {time.time() - t0:.0f}s (last {MAX_AGE_DAYS} days): " +
         ", ".join(f"{k} {v}" for k, v in raw.items()))
@@ -1537,7 +1691,7 @@ def main():
         j["kw"] = keywords(j["title"], j["lines"])
         j["shard"] = shard_of(j["id"])
         j["geo"] = places.geo_points(j.get("places"), j.get("pts")) if j["tier"] != 2 else []
-        n = len(dumps(row_of(j)).encode("utf-8")) + 2
+        n = len(dumps(base_row(j)).encode("utf-8")) + 2      # without "ben": the column is extra room, no job is dropped for it
         if size + n > budget:
             break
         kept.append(j)
@@ -1547,7 +1701,8 @@ def main():
     kept.sort(key=lambda j: (j["posted"], (j["fresh"] or CUTOFF).timestamp()), reverse=True)
 
     # Guardrail: never ship a near-empty feed.
-    prev = previous_total()
+    prev_ids = previous_ids()
+    prev = len(prev_ids)
     if not kept:
         log("ERROR: 0 jobs built - keeping the old files.")
         return 2
@@ -1561,29 +1716,12 @@ def main():
     for j in kept:
         counts[j["src"]] += 1
 
-    # Detail shards (only rewritten when their content changed, to keep git history small).
-    shards = [dict() for _ in range(SHARDS)]
+    prev_days, today = old_new_days(), NOW.date()
     for j in kept:
-        reqs = j.get("req_override") or requirements(j["lines"])
-        # Summary skips the "about the company" / benefits / EEO blocks when the posting marks them with headings.
-        body = kw_lines(j["lines"])
-        body = body if sum(len(t) for _, t in body) >= 150 else j["lines"]
-        shards[j["shard"]][j["id"]] = {"sum": summary(body), "req": reqs, "dept": j["dept"], "type": j["type"]}
-    shard_bytes, changed = 0, 0
-    for i, d in enumerate(shards):
-        path = DETAIL_DIR / f"detail_{i:02d}.json"
-        body = dumps(d)
-        old_body = None
-        if path.exists():
-            try:
-                old_body = dumps(json.loads(path.read_text(encoding="utf-8")).get("d"))
-            except Exception:
-                old_body = None
-        text = '{"made":"' + made + '","d":' + body + "}\n"
-        if old_body != body:
-            write_atomic(path, text)
-            changed += 1
-        shard_bytes += path.stat().st_size
+        read_benefits(j)
+        j["day"] = first_seen(j, prev_ids, prev_days, today)
+    shard_bytes, changed = write_details(DETAIL_DIR, kept, made)
+    n_gov = build_gov(gov, gov_state, made, force)
 
     # Skill word list for the phone (finds skill words in a pasted job or resume). Written every run.
     freq = {}
@@ -1603,10 +1741,20 @@ def main():
     log(f"Places: {n_geo} of {len(kept)} jobs have a map point; {n_pl} town files ({pl_bytes / 1e6:.1f} MB) in jobs/places/")
 
     # Main file: one row per line (smaller git diffs).
-    head = {"made": made, "credit": CREDIT, "counts": counts, "fields": FIELDS}
+    head = {"made": made, "credit": CREDIT_GOV if n_gov else CREDIT, "counts": counts, "fields": FIELDS, "gov": n_gov}
     head_txt = dumps(head)[:-1]
     rows_txt = ",\n".join(dumps(row_of(j)) for j in kept)
     write_atomic(MAIN_FILE, head_txt + ',"m":[\n' + rows_txt + "\n]}\n")
+
+    # New today: small, for the phone's morning look (the whole jobs.json is 3 MB).
+    fresh = [j for j in kept if j["day"]]
+    new_rows = [[j["id"], j["title"], j["company"], j["loc"], j["state"], j["remote"], j["min"], j["max"], j["period"], j["posted"],
+                 j["kw"], j["ind"], j.get("type") or "", j.get("geo") or 0, j["ben"], j["day"]] for j in fresh]
+    write_atomic(DETAIL_DIR / "new.json", dumps({"made": made, "fields": NEW_FIELDS})[:-1] + ',"m":[\n' + ",\n".join(map(dumps, new_rows)) + "\n]}\n")
+
+    # The list of every feed file: what the fallback copies when a build fails (tools/live_feed.py).
+    names = ["jobs.json"] + sorted("jobs/" + p.relative_to(DETAIL_DIR).as_posix() for p in DETAIL_DIR.rglob("*.json") if p.name != "files.json")
+    write_atomic(DETAIL_DIR / "files.json", dumps({"made": made, "files": names}) + "\n")
 
     main_size = MAIN_FILE.stat().st_size
     log("")
@@ -1616,6 +1764,12 @@ def main():
     us_share = sum(1 for j in kept if j["tier"] == 0)
     log(f"US or remote-US: {us_share}; with a state: {sum(1 for j in kept if j['state'])}; "
         f"remote: {sum(1 for j in kept if j['remote'])}; with salary: {sum(1 for j in kept if j['min'])}")
+    has = lambda k: sum(1 for j in kept if k(j["ben"]))
+    log(f"Benefits: vacation days {has(lambda b: re.match(r'v[0-9]', b))}, unlimited {has(lambda b: b.startswith('vu'))}, mentioned "
+        f"{has(lambda b: b.startswith('vm'))}; health {has(lambda b: 'h' in b)}, 401(k) {has(lambda b: 'k' in b)}, parental leave "
+        f"{has(lambda b: 'p' in b)}; not said {has(lambda b: not b)}")
+    log(f"New: {len(fresh)} jobs first seen in the last {NEW_DAYS} days, new.json {(DETAIL_DIR / 'new.json').stat().st_size / 1e3:.0f} KB; "
+        f"files.json lists {len(names)} files")
     log(f"vocab.json {len(words)} words ({(DETAIL_DIR / 'vocab.json').stat().st_size / 1e3:.0f} KB)")
     log(f"jobs.json {main_size / 1e6:.2f} MB; {SHARDS} detail shards {shard_bytes / 1e6:.2f} MB total "
         f"({changed} rewritten, biggest {max((DETAIL_DIR / f'detail_{i:02d}.json').stat().st_size for i in range(SHARDS)) / 1e3:.0f} KB)")

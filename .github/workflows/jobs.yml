@@ -6,6 +6,8 @@
 # Runs: every day, on every push to main (a site change), and from the "Run workflow" button.
 # If a build fails (a source is down, or the half-size guard trips), the site still goes out with YESTERDAY'S live feed, and the
 # run is marked failed so it shows up. 11/17 (was: a daily commit of the feed - about 13 MB a day of repo growth).
+# 12/12: the live feed is copied by tools/live_feed.py, from the feed's own file list (jobs/files.json). The town lists (jobs/places/)
+# were left out of the fallback before, so after a failed build "closest first" would have stopped working until the next good one.
 
 name: Job Hub site + feed
 
@@ -40,12 +42,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Get the live feed (the half-size guard compares to it; it is also the fallback)
-        run: |
-          LIVE="https://smarvel1963-ops.github.io/jobhub"
-          mkdir -p jobs
-          curl -fsSL "$LIVE/jobs.json" -o jobs.json || rm -f jobs.json
-          if [ -f jobs.json ]; then echo "live feed found"; else echo "no live feed yet (first run)"; fi
+      - name: Get the live feed (the half-size guard and "new today" compare to it; federal jobs fall back to it)
+        run: python tools/live_feed.py before
 
       - name: Build the job feed
         id: build
@@ -58,10 +56,7 @@ jobs:
       - name: Build failed - keep yesterday's live feed
         if: steps.build.outcome != 'success'
         run: |
-          LIVE="https://smarvel1963-ops.github.io/jobhub"
-          test -f jobs.json || { echo "No new feed and no live feed to fall back on."; exit 1; }
-          for i in $(seq -w 0 63); do curl -fsSL "$LIVE/jobs/detail_$i.json" -o "jobs/detail_$i.json" || true; done
-          curl -fsSL "$LIVE/jobs/vocab.json" -o jobs/vocab.json || true
+          python tools/live_feed.py all || { echo "No new feed and no live feed to fall back on."; exit 1; }
           echo "Publishing with yesterday's feed."
 
       - uses: actions/upload-pages-artifact@v3
