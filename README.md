@@ -42,4 +42,7 @@ read by sw.js), jobkit.js (share in, usual answers, PDFs), jobalert.js, jobtiles
   main, and by hand). The feed is never committed (.gitignore) - it changes about 13 MB a day. A failed build still publishes, with
   yesterday's live feed, and the run shows as failed. Needs Settings -> Pages -> Source = "GitHub Actions".
 - Release order: the Day Hub repo first (the app's code), then this one: sw.js keeps the engine files for offline use, so they must be live already.
+- The green update button (Scott 12/15: every app has one, at the top): the Day Hub engine's own Update bar (#updBar), so Job Hub has no
+  second one and no second number - ⚙ shows the engine's version. It shows when ../dayhub/version.json goes up. A change to THIS repo's page alone
+  tells nobody: ship it with a Day Hub version. Test: python tests/test_update_button.py
 - Tests: the Day Hub repo (python tests/test_job.py; plus tests/run_tests.py for the whole engine).
