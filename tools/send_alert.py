@@ -12,7 +12,7 @@
 # Env:  ALERT_KEY_PRIVATE   our half of the key pair phones check (tools/make_alert_key.py makes it; a GitHub secret)
 #       FIREBASE_SA         the Firebase service account, the whole JSON (a GitHub secret) - only it may read the list
 #       ALERT_SCHEDULE      which clock line started this run ("7 13 * * *"); empty = started by hand: the hour now
-#       ALERT_HOUR          a run by hand: serve this hour's phones (11 to 18) instead - for trying it out
+#       ALERT_HOUR          a run by hand: serve this hour's phones (11 to 18) instead - for trying it out (never too late then)
 #       ALERT_DRY           "1" = count only, send nothing
 # Without the two secrets it says "not set up" and stops, with no error. Addresses, keys and tokens are never printed.
 # Uses the "cryptography" package (installed by the workflow) for the two signatures; everything else is plain Python.
@@ -32,6 +32,7 @@ SITE = "https://smarvel1963-ops.github.io/jobhub/"
 UA = "JobHub-Alert/1.0"
 TTL = 3 * 3600               # a phone that is off this morning gets it when it wakes within 3 hours, then not at all
 HOURS = range(11, 19)        # the hours alert.yml runs at; the app clamps to the same ones (JHA_UTC in jobalert.js)
+LATE = timedelta(hours=3)    # 12/21: GitHub started these runs 3 to 21 hours late all week. Later than this = nobody gets it: 7 AM must never ring at midnight
 PAGE = 300
 # Only the phone makers' own push services. Our rules check the same list when a phone signs up.
 PUSH_HOST = re.compile(r"^https://(fcm\.googleapis\.com|[a-z0-9-]+\.push\.services\.mozilla\.com|[a-z0-9-]+\.notify\.windows\.com|web\.push\.apple\.com)/[\x21-\x7e]{1,900}$")
@@ -169,6 +170,12 @@ def hour_of(schedule, now=None):
     return int(m.group(1)) if m else (now or datetime.now(timezone.utc)).hour
 
 
+def lateness(hour, now=None):
+    """How long ago this hour's phones were due (7 AM on their clock)."""
+    now = now or datetime.now(timezone.utc)
+    return (now - now.replace(hour=hour, minute=0, second=0, microsecond=0)) % timedelta(days=1)
+
+
 def main():
     private, sa_text = os.environ.get("ALERT_KEY_PRIVATE", "").strip(), os.environ.get("FIREBASE_SA", "").strip()
     if not private or not sa_text:
@@ -179,6 +186,9 @@ def main():
     if hour not in HOURS:
         log(f"{hour}:00 UTC isn't a morning hour - nothing to do.")
         return 0
+    if not by_hand.isdigit() and lateness(hour) > LATE:
+        log(f"GitHub started this {lateness(hour).seconds // 3600} hours late. It isn't morning on those phones any more, so nothing is sent.")
+        return 1                     # marked failed, so it shows up
     if not feed_is_fresh():
         log("Today's job list isn't out yet, so nobody is told it is.")
         return 1                     # marked failed, so it shows up

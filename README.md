@@ -7,7 +7,7 @@ hub to list of aps", 11/15 his 6-screen board, 11/17 "Job Hub"). Board + plan: C
 This repo is Job Hub's OWN shell plus its daily job feed: index.html, manifest.json, icons, sw.js, privacy.html, jobs.json +
 jobs/ (built by tools/build_jobs.py) and the GitHub robot that rebuilds them. The app itself is the shared Hub engine in the Day Hub
 repo, run with window.DH_MODE = "job" plus job.js, jobmatch.js (the matching rules, also
-read by sw.js), jobkit.js (share in, usual answers, PDFs), jobalert.js, jobtiles.css and jobmatch.css (loaded only here).
+read by sw.js), jobkit.js (share in, usual answers, PDFs), jobalert.js, jobdone.js (Done for you), jobtiles.css and jobmatch.css (loaded only here).
 
 - Screens (the board): Career Command Center (Home), Job Radar, Is This Job Right for Me?, Resume Studio, Your Opportunity Pipeline,
   Smart Alerts. Plus What I'm Looking For (the weights), Check a Job I Found (paste any job from any site), More.
@@ -26,7 +26,12 @@ read by sw.js), jobkit.js (share in, usual answers, PDFs), jobalert.js, jobtiles
   (tools/live_feed.py) when a build fails; if one of them won't come, nothing is published and the site that is up stays.
 - The morning alert (12/13, NOT switched on): an EMPTY message at 7 AM on the person's clock; the phone does the matching by itself
   (sw.js push -> dayhub/jobmatch.js). tools/send_alert.py + .github/workflows/alert.yml; tools/make_alert_key.py makes the key pair.
-  How it works and the set-up: C:/MarvelApps/docs/hub_improvement/jobmatch/MORNING_ALERT.md.
+  How it works and the set-up: C:/MarvelApps/docs/hub_improvement/jobmatch/MORNING_ALERT.md. ⚠ 12/21: GitHub's own clock starts it hours
+  late, so the sender stops when it's over 3 hours late; it needs an on-time start before it is switched on (same page).
+- Done for you: the job search (12/21, job 1 of docs/hub_improvement/AI_DOES_THE_WORK_PLAN_2026-12-16.md): off until the person turns it on.
+  Once a day, when the morning alert is tapped or the app is opened, the best new job gets a cover letter and one card says so: Look, or
+  Not for me. One AI letter a day, 30 a month, never sends or applies. The rules are at the top of dayhub/jobdone.js; test: the Day Hub
+  repo, python tests/test_jobdone.py. It works without the morning alert.
 - Share a job in (12/13): manifest.json share_target -> sw.js answers from the phone -> "Check a Job I Found" filled in (jobkit.js).
 - Robot checks, no network: python tests/test_feed.py and python tests/test_alert.py
 - Rules kept from the plan: never invent experience; the match score shows its evidence (the job's words on the resume, and the ones

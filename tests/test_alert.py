@@ -105,12 +105,16 @@ q = json.loads(ASKED[0][2])["structuredQuery"]
 check("only this hour's phones are asked for", q["where"]["fieldFilter"]["value"] == {"integerValue": "13"} and q["from"] == [{"collectionId": "jobalerts"}], q)
 
 print("a whole run")
+utc = lambda *a: datetime(*a, tzinfo=timezone.utc)
+check("on time or a little late: sent", all(A.lateness(h, n) <= A.LATE for h, n in ((13, utc(2026, 12, 21, 13, 7)), (13, utc(2026, 12, 21, 15, 59)), (18, utc(2026, 12, 21, 20, 30)))))
+check("hours late, or past midnight: nobody is woken", all(A.lateness(h, n) > A.LATE for h, n in ((13, utc(2026, 12, 21, 18, 17)), (13, utc(2026, 12, 22, 6, 26)), (18, utc(2026, 12, 22, 8, 28)), (11, utc(2026, 12, 21, 10, 59)))))
 check("the hour is the clock line's, however late it starts", A.hour_of("7 13 * * *") == 13 and A.hour_of("", datetime(2026, 12, 13, 15, 40)) == 15)
 ASKED.clear()
 check("no secrets: says so, asks nobody anything, no error", A.main() == 0 and not ASKED and "isn't set up yet" in LOGS[-1], LOGS[-1:])
 rs = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 pem = rs.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
 os.environ["ALERT_KEY_PRIVATE"], os.environ["ALERT_SCHEDULE"] = text, "7 13 * * *"
+A.lateness = lambda h, now=None: timedelta(minutes=20)          # these runs are on time, whatever the clock says now
 os.environ["FIREBASE_SA"] = json.dumps({"project_id": "p", "client_email": "robot@p.example", "private_key": pem})
 DOCS[:] = DOCS[:5]
 DOCS[2]["document"]["fields"]["ep"]["stringValue"] = "https://web.push.apple.com/gone"
@@ -124,10 +128,12 @@ SENT.clear()
 FEED["made"] = (datetime.now(timezone.utc) - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
 check("yesterday's list: nobody is told there's a new one, and the run shows as failed", A.main() == 1 and not SENT, LOGS[-1])
 FEED["made"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+A.lateness = lambda h, now=None: timedelta(hours=17, minutes=19); n0 = len(ASKED)
+check("GitHub 17 hours late: nothing sent, nothing even asked, says so, shows as failed", A.main() == 1 and not SENT and len(ASKED) == n0 and "17 hours late" in LOGS[-1], LOGS[-1])
 os.environ["ALERT_SCHEDULE"] = "7 3 * * *"
 check("not a morning hour: nothing is sent", A.main() == 0 and not SENT, LOGS[-1])
 os.environ["ALERT_HOUR"] = "13"
-check("by hand, for one hour's phones: sent", A.main() == 0 and len(SENT) == 5, LOGS[-1])
+check("by hand, for one hour's phones: sent, at any time of day", A.main() == 0 and len(SENT) == 5, LOGS[-1])
 
 print("the clock")
 yml = (ROOT / ".github" / "workflows" / "alert.yml").read_text(encoding="utf-8")

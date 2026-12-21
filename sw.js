@@ -12,7 +12,7 @@ const CACHE = "jobhub-v3";
 try { importScripts("../dayhub/jobmatch.js"); } catch (e) { /* not there yet: the alert then just says the list is ready */ }
 const SHELL = ["./", "index.html", "manifest.json", "icon-192.png", "icon-512.png", "icon-180.png",
   "../dayhub/styles.css", "../dayhub/jobtiles.css", "../dayhub/jobmatch.css", "../dayhub/features.js", "../dayhub/app.js", "../dayhub/scenes.js", "../dayhub/cruise.js", "../dayhub/shell.js", "../dayhub/trip.js", "../dayhub/ships.js",
-  "../dayhub/jobmatch.js", "../dayhub/job.js", "../dayhub/jobkit.js", "../dayhub/jobalert.js", "../dayhub/basics.js", "../dayhub/ui.js", "privacy.html", "../dayhub/terms.html"];
+  "../dayhub/jobmatch.js", "../dayhub/job.js", "../dayhub/jobkit.js", "../dayhub/jobalert.js", "../dayhub/jobdone.js", "../dayhub/basics.js", "../dayhub/ui.js", "privacy.html", "../dayhub/terms.html"];
 self.addEventListener("install", e => {
   self.skipWaiting();
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)));
